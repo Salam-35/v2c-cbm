@@ -1,0 +1,67 @@
+# Default configuration for V2C-CBM
+experiment: v2c_cbm
+seed: 42
+device: cuda
+
+# Dataset configuration
+dataset:
+  name: flowers
+  root: /path/to/dataset
+  num_classes: 102
+  num_concepts: 300
+  batch_size: 32
+  num_workers: 4
+  augment: true
+  image_size: 224
+
+# Model configuration
+encoder:
+  type: clip
+  model_name: "ViT-L/14"
+  pretrained: true
+  finetune: false
+
+cbm_head:
+  mode: sigmoid
+  use_bias_gamma: true
+
+classifier_head:
+  kind: linear
+  dropout: 0.0
+
+projector: dot
+temperature: 0.07
+
+# Training configuration
+epochs: 100
+optimizer:
+  type: adamw
+  lr: 5e-4
+  weight_decay: 0.01
+
+scheduler:
+  type: cosine
+  warmup_epochs: 5
+
+# Loss configuration
+loss:
+  lambda_ce: 1.0
+  lambda_concept: 1.0
+  lambda_kl: 0.1
+  lambda_bimodal: 0.05
+  lambda_ent_gamma: 0.01
+  concept_supervision: bce
+  kl_mode: batch_conceptwise
+
+# Training settings
+training:
+  mixed_precision: true
+  gradient_clip_norm: 1.0
+  log_interval: 10
+  eval_interval: 1
+  early_stopping_patience: 20
+
+# Paths
+save_dir: ./outputs
+checkpoint_dir: ./checkpoints
+artifacts_dir: ./data/artifacts
