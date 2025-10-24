@@ -90,9 +90,12 @@ class WasteDataset(Dataset):
 
     def _auto_discover_splits(self):
         """Auto-discover images in split directory."""
-        split_dir = os.path.join(self.root, self.split)
-        if not os.path.exists(split_dir):
-            raise ValueError(f"Split directory not found: {split_dir}")
+        split_dir = self._resolve_split_dir(self.split)
+        if split_dir is None:
+            raise ValueError(
+                f"Split directory not found for '{self.split}'. "
+                f"Looked under root={self.root} for common variants like Train/Val/Test."
+            )
 
         self.image_paths = []
         for class_dir in sorted(os.listdir(split_dir)):
@@ -100,8 +103,51 @@ class WasteDataset(Dataset):
             if os.path.isdir(class_path):
                 for img_file in sorted(os.listdir(class_path)):
                     if img_file.lower().endswith(('.jpg', '.jpeg', '.png')):
-                        rel_path = os.path.join(self.split, class_dir, img_file)
+                        # Preserve actual split folder name discovered on disk
+                        rel_path = os.path.join(os.path.basename(split_dir), class_dir, img_file)
                         self.image_paths.append(rel_path)
+
+    def _resolve_split_dir(self, split: str) -> Optional[str]:
+        """Resolve split directory in a case-insensitive and alias-friendly way.
+
+        Supports common variants like Train/train, Val/val/validation, Test/test.
+        Returns the actual existing directory path or None if not found.
+        """
+        # 1) Exact match
+        exact = os.path.join(self.root, split)
+        if os.path.isdir(exact):
+            return exact
+
+        # 2) Case-insensitive search among immediate subdirectories
+        candidates = {d.lower(): d for d in os.listdir(self.root) if os.path.isdir(os.path.join(self.root, d))}
+
+        # Map aliases
+        normalized = split.lower()
+        alias_map = {
+            'train': ['train', 'tr', 'training'],
+            'val': ['val', 'valid', 'validation'],
+            'test': ['test', 'te', 'testing']
+        }
+
+        # Try direct lower-case match first
+        if normalized in candidates:
+            return os.path.join(self.root, candidates[normalized])
+
+        # Try aliases
+        for key, aliases in alias_map.items():
+            if normalized == key or normalized in aliases:
+                for a in [*aliases, key]:
+                    if a in candidates:
+                        return os.path.join(self.root, candidates[a])
+
+        # 3) Try capitalized versions (Train/Val/Test)
+        cap = split.capitalize()
+        cap_path = os.path.join(self.root, cap)
+        if os.path.isdir(cap_path):
+            return cap_path
+
+        # Not found
+        return None
 
     def _load_concept_labels(self, concept_labels_file: str):
         """Load concept labels from file."""
@@ -120,7 +166,7 @@ class WasteDataset(Dataset):
 
     def _load_class_labels(self):
         """Load class labels from directory structure or metadata."""
-        if self.dataset_name in ['flowers', 'wbcatt']:
+        if self.dataset_name in ['flowers', 'wbcatt', 'garbage']:
             # Extract class from directory structure
             self.class_labels = {}
             class_to_idx = {}
@@ -262,11 +308,12 @@ def create_concept_aware_dataset(
         'derm7pt': 'concept_labels_derm7pt.csv',
         'wbcatt': 'concept_labels_wbcatt.csv',
         'ph2': 'concept_labels_ph2.csv',
-        'flowers': None  # No GT concepts, use V2C only
+        'flowers': None,  # No GT concepts, use V2C only
+        'garbage': None   # No GT concepts, use V2C only
     }
 
     concept_labels_file = None
-    if concept_files[dataset_name]:
+    if dataset_name in concept_files and concept_files[dataset_name]:
         concept_labels_file = os.path.join(root, concept_files[dataset_name])
 
     # Determine splits file

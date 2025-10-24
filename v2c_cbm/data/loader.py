@@ -57,6 +57,7 @@ def collate_fn(batch):
     """
     # Separate different components
     images = torch.stack([item['image'] for item in batch])
+    # Standardize to plural key for batches
     class_labels = torch.stack([item['class_label'] for item in batch])
     image_paths = [item['image_path'] for item in batch]
 
@@ -70,7 +71,7 @@ def collate_fn(batch):
 
     return {
         'image': images,
-        'class_label': class_labels,
+        'class_labels': class_labels,
         'concept_labels': concept_labels,
         'concept_mask': concept_masks,
         'image_path': image_paths
@@ -137,7 +138,7 @@ def create_dataloaders_from_config(
         dataset = create_concept_aware_dataset(
             root=dataset_root,
             split=split,
-            dataset_name=config["dataset_name"],
+            dataset_name=config.get("dataset_name", config.get("name", "custom")),
             config=config,
             transform=transforms_dict[split]
         )

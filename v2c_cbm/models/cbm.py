@@ -386,6 +386,22 @@ def create_v2c_cbm_from_config(config: Dict) -> V2C_CBM:
     Returns:
         V2C_CBM model instance
     """
+    # Temporarily disable struct mode for config updates
+    from omegaconf import OmegaConf
+    is_struct = OmegaConf.is_struct(config)
+    if is_struct:
+        OmegaConf.set_struct(config, False)
+
+    # Ensure required dimensions are available, allow fallback to dataset section
+    if "num_concepts" not in config and isinstance(config.get("dataset"), dict):
+        ds = config.get("dataset")
+        if isinstance(ds, dict) and "num_concepts" in ds:
+            config["num_concepts"] = ds["num_concepts"]
+    if "num_classes" not in config and isinstance(config.get("dataset"), dict):
+        ds = config.get("dataset")
+        if isinstance(ds, dict) and "num_classes" in ds:
+            config["num_classes"] = ds["num_classes"]
+
     # Create encoder
     encoder_config = config.get("encoder", {})
     encoder = create_encoder(
@@ -395,6 +411,10 @@ def create_v2c_cbm_from_config(config: Dict) -> V2C_CBM:
 
     # Update feature dimension in config
     config["feature_dim"] = get_encoder_feature_dim(encoder)
+
+    # Re-enable struct mode if it was enabled
+    if is_struct:
+        OmegaConf.set_struct(config, True)
 
     # Create heads
     cbm_head = create_cbm_head(config)

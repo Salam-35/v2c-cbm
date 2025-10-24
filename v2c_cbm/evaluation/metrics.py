@@ -2,7 +2,7 @@
 
 import torch
 import numpy as np
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Tuple, Any, Sequence
 from sklearn.metrics import (
     accuracy_score, f1_score, precision_score, recall_score,
     roc_auc_score, average_precision_score, confusion_matrix,
@@ -12,7 +12,8 @@ from sklearn.metrics import (
 
 def compute_metrics(
     predictions: Dict[str, torch.Tensor],
-    targets: Dict[str, torch.Tensor]
+    targets: Dict[str, torch.Tensor],
+    include_cbm_metrics: bool = True
 ) -> Dict[str, float]:
     """
     Compute comprehensive evaluation metrics.
@@ -20,6 +21,7 @@ def compute_metrics(
     Args:
         predictions: Dictionary with model predictions
         targets: Dictionary with ground truth targets
+        include_cbm_metrics: Whether to compute CBM-specific metrics
 
     Returns:
         Dictionary with computed metrics
@@ -46,6 +48,15 @@ def compute_metrics(
             concept_mask
         )
         metrics.update(concept_metrics)
+
+    # CBM-specific metrics
+    if include_cbm_metrics:
+        cbm_metrics = compute_cbm_specific_metrics(predictions, targets)
+        metrics.update(cbm_metrics)
+
+        # Reliability metrics
+        reliability_metrics = compute_reliability_metrics(predictions, targets)
+        metrics.update(reliability_metrics)
 
     return metrics
 
@@ -191,3 +202,161 @@ def compute_reliability_metrics(
             metrics["fwq"] = 0.0
 
     return metrics
+
+
+def compute_cbm_specific_metrics(
+    predictions: Dict[str, torch.Tensor],
+    targets: Dict[str, torch.Tensor],
+    model_output: Optional[Dict[str, torch.Tensor]] = None
+) -> Dict[str, float]:
+    """
+    Compute CBM-specific interpretability metrics.
+
+    Args:
+        predictions: Model predictions
+        targets: Ground truth targets
+        model_output: Raw model output with auxiliary info
+
+    Returns:
+        Dictionary with CBM-specific metrics
+    """
+    metrics = {}
+
+    # Concept completeness score
+    if "concept_probs" in predictions:
+        concept_probs = predictions["concept_probs"].cpu().numpy()
+
+        # Average concept activation (how many concepts are active)
+        concept_activations = (concept_probs > 0.5).mean(axis=1)
+        metrics["concept_completeness_mean"] = float(concept_activations.mean())
+        metrics["concept_completeness_std"] = float(concept_activations.std())
+
+        # Concept sparsity (how sparse are concept activations)
+        metrics["concept_sparsity"] = float(1.0 - concept_activations.mean())
+
+        # Concept entropy (distribution of activations)
+        concept_entropy = -(concept_probs * np.log(concept_probs + 1e-8) +
+                          (1 - concept_probs) * np.log(1 - concept_probs + 1e-8))
+        metrics["concept_entropy_mean"] = float(concept_entropy.mean())
+
+    # Prediction confidence
+    if "class_probs" in predictions:
+        class_probs = predictions["class_probs"].cpu().numpy()
+        max_probs = np.max(class_probs, axis=1)
+
+        metrics["prediction_confidence_mean"] = float(max_probs.mean())
+        metrics["prediction_confidence_std"] = float(max_probs.std())
+
+        # Prediction entropy
+        class_entropy = -np.sum(class_probs * np.log(class_probs + 1e-8), axis=1)
+        metrics["prediction_entropy_mean"] = float(class_entropy.mean())
+
+    # Concept-class alignment (if we have concept labels)
+    if "concept_labels" in targets and targets["concept_labels"] is not None:
+        concept_labels = targets["concept_labels"].cpu().numpy()
+        concept_probs = predictions["concept_probs"].cpu().numpy()
+        concept_preds = (concept_probs > 0.5).astype(float)
+
+        # Concept agreement rate
+        mask = targets.get("concept_mask")
+        if mask is not None:
+            mask = mask.cpu().numpy()
+            valid_concepts = mask.sum()
+            if valid_concepts > 0:
+                agreement = ((concept_preds == concept_labels) * mask).sum() / valid_concepts
+                metrics["concept_alignment"] = float(agreement)
+
+    return metrics
+
+
+def format_metrics_table(metrics: Dict[str, float], title: str = "Metrics") -> str:
+    """
+    Format metrics as a nice table string.
+
+    Args:
+        metrics: Dictionary of metrics
+        title: Table title
+
+    Returns:
+        Formatted string
+    """
+    lines = []
+    lines.append("=" * 70)
+    lines.append(f"  {title}")
+    lines.append("=" * 70)
+
+    # Group metrics by category
+    categories = {
+        "Classification": [],
+        "Concept": [],
+        "Loss": [],
+        "CBM-Specific": [],
+        "Other": []
+    }
+
+    for key, value in sorted(metrics.items()):
+        if key.startswith("class_"):
+            categories["Classification"].append((key, value))
+        elif key.startswith("concept_"):
+            categories["Concept"].append((key, value))
+        elif key.startswith("loss_"):
+            categories["Loss"].append((key, value))
+        elif key in ["concept_completeness_mean", "concept_sparsity", "prediction_confidence_mean",
+                     "concept_alignment", "concept_entropy_mean", "prediction_entropy_mean"]:
+            categories["CBM-Specific"].append((key, value))
+        else:
+            categories["Other"].append((key, value))
+
+    for category, items in categories.items():
+        if items:
+            lines.append(f"\n  {category}:")
+            lines.append("  " + "-" * 66)
+            for key, value in items:
+                display_key = key.replace("_", " ").title()
+                if isinstance(value, float):
+                    lines.append(f"    {display_key:<45} {value:>10.4f}")
+                else:
+                    lines.append(f"    {display_key:<45} {value:>10}")
+
+    lines.append("=" * 70)
+    return "\n".join(lines)
+
+
+def compute_per_class_report(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, Dict[str, float]]:
+    """Return sklearn-style per-class report as a dict.
+
+    Keys are string class indices; values contain precision, recall, f1-score, support.
+    """
+    report = classification_report(y_true, y_pred, output_dict=True, zero_division=0)
+    # Filter only numeric class entries
+    per_class = {k: v for k, v in report.items() if k.isdigit()}
+    return per_class
+
+
+def format_classwise_table(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    class_names: Optional[Sequence[str]] = None,
+    title: str = "Per-class Metrics"
+) -> str:
+    """Format per-class precision/recall/f1/support as a table string."""
+    per_class = compute_per_class_report(y_true, y_pred)
+    lines: List[str] = []
+    lines.append("-" * 80)
+    lines.append(f"  {title}")
+    lines.append("-" * 80)
+    lines.append(f"    {'Class':<35} {'Prec':>7} {'Rec':>7} {'F1':>7} {'Support':>8}")
+    lines.append("    " + "-" * 70)
+
+    for k in sorted(per_class.keys(), key=lambda x: int(x)):
+        idx = int(k)
+        name = class_names[idx] if class_names is not None and idx < len(class_names) else f"Class {idx}"
+        stats = per_class[k]
+        prec = float(stats.get('precision', 0.0))
+        rec = float(stats.get('recall', 0.0))
+        f1 = float(stats.get('f1-score', 0.0))
+        support = int(stats.get('support', 0))
+        lines.append(f"    {name:<35} {prec:>7.3f} {rec:>7.3f} {f1:>7.3f} {support:>8}")
+
+    lines.append("-" * 80)
+    return "\n".join(lines)

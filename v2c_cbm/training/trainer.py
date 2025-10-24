@@ -8,6 +8,10 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 from torch.cuda.amp import GradScaler, autocast
+try:
+    from tqdm.auto import tqdm as _tqdm_auto
+except Exception:  # pragma: no cover - tqdm optional
+    _tqdm_auto = None
 import logging
 from collections import defaultdict
 
@@ -33,8 +37,11 @@ class CBMTrainer:
         log_interval: int = 10,
         eval_interval: int = 1,
         save_best_only: bool = True,
+        checkpoint_interval: int = 5,
         early_stopping_patience: int = 20,
-        early_stopping_metric: str = "val_class_f1",
+        early_stopping_metric: str = "class_accuracy",
+        use_tqdm: bool = True,
+        log_classwise: bool = False,
         logger: Optional[logging.Logger] = None
     ):
         """
@@ -51,6 +58,7 @@ class CBMTrainer:
             log_interval: Logging interval (steps)
             eval_interval: Evaluation interval (epochs)
             save_best_only: Whether to save only best checkpoints
+            checkpoint_interval: Save checkpoint every N epochs (default: 5)
             early_stopping_patience: Early stopping patience
             early_stopping_metric: Metric for early stopping
             logger: Logger instance
@@ -67,9 +75,15 @@ class CBMTrainer:
         self.log_interval = log_interval
         self.eval_interval = eval_interval
         self.save_best_only = save_best_only
+        self.checkpoint_interval = checkpoint_interval
         self.early_stopping_patience = early_stopping_patience
         self.early_stopping_metric = early_stopping_metric
         self.logger = logger or logging.getLogger(__name__)
+        # tqdm support
+        self._tqdm = _tqdm_auto
+        self.use_tqdm = bool(use_tqdm and (self._tqdm is not None))
+        self.log_classwise = log_classwise
+        self.class_names: Optional[List[str]] = None
 
         # Training state
         self.current_epoch = 0
@@ -108,6 +122,14 @@ class CBMTrainer:
         """
         self.model.train()
         epoch_metrics = defaultdict(list)
+
+        pbar = None
+        if self.use_tqdm:
+            total_batches = len(train_loader) if hasattr(train_loader, "__len__") else None
+            pbar = self._tqdm(total=total_batches,
+                              desc=f"Train Epoch {self.current_epoch}",
+                              dynamic_ncols=True,
+                              leave=False)
 
         for batch_idx, batch in enumerate(train_loader):
             # Move batch to device
@@ -153,9 +175,24 @@ class CBMTrainer:
             for key, value in loss_dict.items():
                 epoch_metrics[key].append(value.item() if torch.is_tensor(value) else value)
 
-            # Periodic logging
-            if batch_idx % self.log_interval == 0:
-                self._log_training_step(batch_idx, len(train_loader), loss_dict)
+            # Periodic progress update/logging
+            if self.use_tqdm:
+                # Lightweight live metrics on the bar
+                if batch_idx % self.log_interval == 0:
+                    lr = get_learning_rate(self.optimizer)
+                    pbar.set_postfix({
+                        "loss": f"{loss_dict['total_loss']:.4f}",
+                        "lr": f"{lr:.2e}"
+                    })
+                if pbar is not None:
+                    pbar.update(1)
+            else:
+                if batch_idx % self.log_interval == 0:
+                    self._log_training_step(batch_idx, len(train_loader), loss_dict)
+
+        # Close progress bar if used
+        if pbar is not None:
+            pbar.close()
 
         # Compute epoch averages
         epoch_metrics = {key: np.mean(values) for key, values in epoch_metrics.items()}
@@ -185,6 +222,14 @@ class CBMTrainer:
         all_targets = defaultdict(list)
         loss_metrics = defaultdict(list)
 
+        pbar = None
+        if self.use_tqdm:
+            total_batches = len(eval_loader) if hasattr(eval_loader, "__len__") else None
+            pbar = self._tqdm(total=total_batches,
+                              desc="Evaluating",
+                              dynamic_ncols=True,
+                              leave=False)
+
         with torch.no_grad():
             for batch in eval_loader:
                 batch = self._move_batch_to_device(batch)
@@ -210,6 +255,12 @@ class CBMTrainer:
                     all_targets["concept_labels"].append(batch["concept_labels"].cpu())
                     if batch.get("concept_mask") is not None:
                         all_targets["concept_mask"].append(batch["concept_mask"].cpu())
+
+                if pbar is not None:
+                    pbar.update(1)
+
+        if pbar is not None:
+            pbar.close()
 
         # Concatenate all predictions and targets
         predictions = {}
@@ -288,7 +339,15 @@ class CBMTrainer:
             # Validation
             val_metrics = None
             if val_loader is not None and epoch % self.eval_interval == 0:
-                val_metrics = self.evaluate(val_loader, concept_priors)
+                if self.log_classwise:
+                    eval_result = self.evaluate(val_loader, concept_priors, return_predictions=True)
+                    if isinstance(eval_result, tuple):
+                        val_metrics, val_predictions, val_targets = eval_result
+                    else:  # safety fallback
+                        val_metrics = eval_result
+                        val_predictions, val_targets = None, None
+                else:
+                    val_metrics = self.evaluate(val_loader, concept_priors)
                 self.val_history.update({f"val_{k}": self.val_history[f"val_{k}"] + [v]
                                        for k, v in val_metrics.items()})
 
@@ -306,7 +365,9 @@ class CBMTrainer:
 
             # Logging
             epoch_time = time.time() - epoch_start_time
-            self._log_epoch(epoch, train_metrics, val_metrics, epoch_time)
+            self._log_epoch(epoch, train_metrics, val_metrics, epoch_time,
+                            val_predictions if self.log_classwise else None,
+                            val_targets if self.log_classwise else None)
 
         # Final test evaluation
         if test_loader is not None:
@@ -374,11 +435,17 @@ class CBMTrainer:
 
     def _save_checkpoint(self, epoch: int, val_metrics: Dict[str, float]):
         """Save model checkpoint."""
+        # Save scheduler state dict if available
+        scheduler_state = None
+        if self.scheduler is not None:
+            if hasattr(self.scheduler, 'state_dict'):
+                scheduler_state = self.scheduler.state_dict()
+
         checkpoint = {
             'epoch': epoch,
             'model_state_dict': self.model.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(),
-            'scheduler_state_dict': self.scheduler.state_dict() if self.scheduler else None,
+            'scheduler_state_dict': scheduler_state,
             'val_metrics': val_metrics,
             'best_metrics': self.best_metrics,
             'global_step': self.global_step,
@@ -388,8 +455,14 @@ class CBMTrainer:
         if self.mixed_precision:
             checkpoint['scaler_state_dict'] = self.scaler.state_dict()
 
-        # Save regular checkpoint
-        if not self.save_best_only:
+        # Save periodic checkpoint every N epochs
+        if epoch % self.checkpoint_interval == 0:
+            checkpoint_path = os.path.join(self.checkpoint_dir, f"checkpoint_epoch_{epoch}.pt")
+            torch.save(checkpoint, checkpoint_path)
+            self.logger.info(f"Saved checkpoint at epoch {epoch}")
+
+        # Save regular checkpoint (if not save_best_only)
+        if not self.save_best_only and epoch % self.checkpoint_interval != 0:
             checkpoint_path = os.path.join(self.checkpoint_dir, f"checkpoint_epoch_{epoch}.pt")
             torch.save(checkpoint, checkpoint_path)
 
@@ -398,7 +471,11 @@ class CBMTrainer:
         if metric_value is not None and self.early_stopping_counter == 0:
             best_path = os.path.join(self.checkpoint_dir, "best_model.pt")
             torch.save(checkpoint, best_path)
-            self.logger.info(f"Saved best model with {self.early_stopping_metric}: {metric_value:.4f}")
+            self.logger.info(f"✓ Saved best model with {self.early_stopping_metric}: {metric_value:.4f}")
+
+        # Also save latest checkpoint
+        latest_path = os.path.join(self.checkpoint_dir, "latest_model.pt")
+        torch.save(checkpoint, latest_path)
 
     def load_checkpoint(self, checkpoint_path: str):
         """Load model checkpoint."""
@@ -407,8 +484,10 @@ class CBMTrainer:
         self.model.load_state_dict(checkpoint['model_state_dict'])
         self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
 
+        # Load scheduler state if both scheduler exists and has state_dict method
         if self.scheduler and checkpoint.get('scheduler_state_dict'):
-            self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+            if hasattr(self.scheduler, 'load_state_dict'):
+                self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
 
         if self.mixed_precision and checkpoint.get('scaler_state_dict'):
             self.scaler.load_state_dict(checkpoint['scaler_state_dict'])
@@ -434,18 +513,78 @@ class CBMTrainer:
         epoch: int,
         train_metrics: Dict[str, float],
         val_metrics: Optional[Dict[str, float]],
-        epoch_time: float
+        epoch_time: float,
+        val_predictions: Optional[Dict[str, torch.Tensor]] = None,
+        val_targets: Optional[Dict[str, torch.Tensor]] = None
     ):
-        """Log epoch results."""
-        log_str = f"Epoch {epoch} ({epoch_time:.2f}s): "
-        log_str += f"Train Loss: {train_metrics.get('total_loss', 0):.4f}"
+        """Log epoch results with nice formatting."""
+        # Import format_metrics_table
+        from ..evaluation.metrics import format_metrics_table, format_classwise_table
 
+        # Header
+        self.logger.info("\n" + "=" * 80)
+        self.logger.info(f"  EPOCH {epoch:3d} Summary (Time: {epoch_time:.2f}s)")
+        self.logger.info("=" * 80)
+
+        # Training metrics
+        self.logger.info("\n  Training Metrics:")
+        self.logger.info("  " + "-" * 76)
+        self.logger.info(f"    {'Total Loss':<30} {train_metrics.get('total_loss', 0):>10.4f}")
+        self.logger.info(f"    {'Learning Rate':<30} {train_metrics.get('lr', 0):>10.2e}")
+
+        # Show key loss components if available
+        if 'ce_loss' in train_metrics:
+            self.logger.info(f"    {'CE Loss':<30} {train_metrics.get('ce_loss', 0):>10.4f}")
+        if 'concept_loss' in train_metrics:
+            self.logger.info(f"    {'Concept Loss':<30} {train_metrics.get('concept_loss', 0):>10.4f}")
+        if 'kl_loss' in train_metrics:
+            self.logger.info(f"    {'KL Loss':<30} {train_metrics.get('kl_loss', 0):>10.4f}")
+
+        # Validation metrics with nice table
         if val_metrics:
-            log_str += f", Val Loss: {val_metrics.get('loss_total_loss', 0):.4f}"
-            log_str += f", Val Acc: {val_metrics.get('class_accuracy', 0):.4f}"
-            log_str += f", Val F1: {val_metrics.get('class_f1_macro', 0):.4f}"
+            self.logger.info("\n  Validation Metrics:")
+            self.logger.info("  " + "-" * 76)
 
-        self.logger.info(log_str)
+            # Key metrics first
+            key_metrics = [
+                ('class_accuracy', 'Accuracy'),
+                ('class_f1_macro', 'F1 Score (Macro)'),
+                ('class_precision_macro', 'Precision (Macro)'),
+                ('class_recall_macro', 'Recall (Macro)'),
+                ('loss_total_loss', 'Total Loss')
+            ]
+
+            for metric_key, metric_name in key_metrics:
+                if metric_key in val_metrics:
+                    self.logger.info(f"    {metric_name:<30} {val_metrics[metric_key]:>10.4f}")
+
+            # CBM-specific metrics
+            if 'concept_completeness_mean' in val_metrics:
+                self.logger.info("\n  CBM-Specific Metrics:")
+                self.logger.info("  " + "-" * 76)
+                self.logger.info(f"    {'Concept Completeness':<30} {val_metrics['concept_completeness_mean']:>10.4f}")
+                self.logger.info(f"    {'Concept Sparsity':<30} {val_metrics.get('concept_sparsity', 0):>10.4f}")
+                self.logger.info(f"    {'Prediction Confidence':<30} {val_metrics.get('prediction_confidence_mean', 0):>10.4f}")
+
+            # Best model indicator
+            if self.early_stopping_counter == 0:
+                self.logger.info(f"\n  {'*** NEW BEST MODEL ***':^78}")
+
+            # Optional: detailed per-class metrics
+            if self.log_classwise and val_predictions is not None and val_targets is not None:
+                try:
+                    y_true = val_targets["class_labels"].cpu().numpy()
+                    y_pred = torch.argmax(val_predictions["class_probs"], dim=1).cpu().numpy()
+                    classwise_str = format_classwise_table(
+                        y_true, y_pred,
+                        class_names=self.class_names,
+                        title="Per-class (Validation)"
+                    )
+                    self.logger.info("\n" + classwise_str)
+                except Exception as e:
+                    self.logger.warning(f"Failed to compute classwise report: {e}")
+
+        self.logger.info("=" * 80 + "\n")
 
     def get_model(self) -> nn.Module:
         """Get the model."""
@@ -454,6 +593,10 @@ class CBMTrainer:
     def get_training_history(self) -> Dict[str, List]:
         """Get training history."""
         return {**self.train_history, **self.val_history}
+
+    def set_class_names(self, names: List[str]) -> None:
+        """Optionally set human-readable class names for reports."""
+        self.class_names = list(names)
 
 
 def create_trainer_from_config(
@@ -475,10 +618,13 @@ def create_trainer_from_config(
         mixed_precision=train_config.get("mixed_precision", True),
         gradient_clip_norm=train_config.get("gradient_clip_norm", None),
         accumulation_steps=train_config.get("accumulation_steps", 1),
-        checkpoint_dir=train_config.get("checkpoint_dir", "./checkpoints"),
+        checkpoint_dir=config.get("checkpoint_dir", "./checkpoints"),
         log_interval=train_config.get("log_interval", 10),
         eval_interval=train_config.get("eval_interval", 1),
         save_best_only=train_config.get("save_best_only", True),
+        checkpoint_interval=train_config.get("checkpoint_interval", 5),
         early_stopping_patience=train_config.get("early_stopping_patience", 20),
-        early_stopping_metric=train_config.get("early_stopping_metric", "val_class_f1")
+        early_stopping_metric=train_config.get("early_stopping_metric", "class_accuracy"),
+        use_tqdm=train_config.get("use_tqdm", True),
+        log_classwise=train_config.get("log_classwise", False)
     )

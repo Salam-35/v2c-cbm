@@ -60,8 +60,30 @@ training:
   log_interval: 10
   eval_interval: 1
   early_stopping_patience: 20
+  use_tqdm: true
+  log_classwise: false
 
 # Paths
 save_dir: ./outputs
 checkpoint_dir: ./checkpoints
 artifacts_dir: ./data/artifacts
+
+# Inference configuration
+inference:
+  images: null            # path to image file or directory
+  checkpoint: null        # path to model checkpoint (defaults to best/latest in checkpoint_dir)
+  top_k: 10               # top-K concepts to list/visualize
+  save_dir: ./outputs/inference
+  visualize: false        # generate heatmaps for concepts
+  max_concept_plots: 8    # limit number of concept heatmaps per image
+  heatmap_method: input_gradients  # input_gradients | integrated_gradients
+  save_grid: true
+  evaluate: false         # run metrics on a labeled split
+  eval_split: test        # which split to evaluate: train|val|test
+  log_classwise: false    # print per-class precision/recall/F1
+
+# Testing configuration
+testing:
+  checkpoint: null        # path to model checkpoint; defaults to best/latest in checkpoint_dir
+  log_classwise: true
+  save_predictions: true

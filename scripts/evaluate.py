@@ -21,6 +21,26 @@ def main(cfg: DictConfig) -> None:
     """Main evaluation function."""
     logger = setup_logger()
 
+    # Create dataloaders first so we can infer num_classes
+    dataloaders = create_dataloaders_from_config(
+        config=cfg.dataset,
+        dataset_root=cfg.dataset.root
+    )
+
+    # Infer num_classes from dataset if needed
+    try:
+        any_split = 'test' if 'test' in dataloaders else 'val' if 'val' in dataloaders else 'train'
+        ds = dataloaders[any_split].dataset
+        inferred_num_classes = len(set(ds.class_labels.values()))
+    except Exception:
+        inferred_num_classes = None
+
+    if getattr(cfg, 'num_classes', None) in (None, 0) and inferred_num_classes:
+        cfg.num_classes = inferred_num_classes
+    if getattr(cfg, 'dataset', None) is not None:
+        if getattr(cfg.dataset, 'num_classes', None) in (None, 0) and inferred_num_classes:
+            cfg.dataset.num_classes = inferred_num_classes
+
     # Create model
     model = create_v2c_cbm_from_config(cfg)
 
@@ -28,12 +48,6 @@ def main(cfg: DictConfig) -> None:
     if cfg.get("checkpoint_path"):
         load_checkpoint(cfg.checkpoint_path, model, device=cfg.get("device", "cpu"))
         logger.info(f"Loaded checkpoint from {cfg.checkpoint_path}")
-
-    # Create dataloaders
-    dataloaders = create_dataloaders_from_config(
-        config=cfg.dataset,
-        dataset_root=cfg.dataset.root
-    )
 
     # Create evaluator
     evaluator = CBMEvaluator(model, device=cfg.get("device", "cuda"))

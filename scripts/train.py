@@ -39,8 +39,36 @@ def main(cfg: DictConfig) -> None:
 
     # Create tokenizer and load artifacts
     tokenizer = create_tokenizer_from_config(cfg)
-    if os.path.exists(cfg.get("artifacts_dir", "./data/artifacts")):
-        tokenizer.load_artifacts(cfg.artifacts_dir)
+    artifacts_dir = cfg.get("artifacts_dir", "./data/artifacts")
+    if os.path.exists(artifacts_dir):
+        tokenizer.load_artifacts(artifacts_dir)
+    else:
+        logger.warning(f"Artifacts dir not found at {artifacts_dir}. Proceeding without tokenizer artifacts.")
+
+    # Infer num_classes from training dataset if not provided
+    try:
+        train_ds = dataloaders["train"].dataset
+        inferred_num_classes = len(set(train_ds.class_labels.values()))
+    except Exception:
+        inferred_num_classes = None
+
+    # Update cfg with derived sizes (temporarily disable struct mode)
+    from omegaconf import OmegaConf
+    OmegaConf.set_struct(cfg, False)
+
+    if getattr(cfg, 'num_classes', None) in (None, 0) and inferred_num_classes:
+        cfg.num_classes = inferred_num_classes
+    if getattr(cfg, 'dataset', None) is not None:
+        if getattr(cfg.dataset, 'num_classes', None) in (None, 0) and inferred_num_classes:
+            cfg.dataset.num_classes = inferred_num_classes
+
+    if getattr(cfg, 'num_concepts', None) in (None, 0) and getattr(tokenizer, 'concepts_raw', None) is not None:
+        cfg.num_concepts = int(len(tokenizer.concepts_raw))
+    if getattr(cfg, 'dataset', None) is not None and getattr(cfg.dataset, 'num_concepts', None) in (None, 0):
+        if getattr(tokenizer, 'concepts_raw', None) is not None:
+            cfg.dataset.num_concepts = int(len(tokenizer.concepts_raw))
+
+    OmegaConf.set_struct(cfg, True)
 
     # Create model
     model = create_v2c_cbm_from_config(cfg)
@@ -60,6 +88,13 @@ def main(cfg: DictConfig) -> None:
         scheduler=scheduler,
         config=cfg
     )
+
+    # If available, attach human-readable class names for classwise reports
+    try:
+        if hasattr(tokenizer, "cls_names") and tokenizer.cls_names is not None:
+            trainer.set_class_names([str(x) for x in tokenizer.cls_names])
+    except Exception:
+        pass
 
     # Load concept priors if available
     concept_priors = None

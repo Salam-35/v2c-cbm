@@ -301,6 +301,10 @@ class CBMLossFunction(nn.Module):
         # concept_probs: [batch_size, num_concepts]
         # priors: [num_concepts, num_classes] or [batch_size, num_concepts]
 
+        # Ensure priors is on the same device as concept_probs
+        if priors.device != concept_probs.device:
+            priors = priors.to(concept_probs.device)
+
         if priors.dim() == 2 and priors.size(0) == concept_probs.size(1):
             # priors is [num_concepts, num_classes], need to index by class
             batch_priors = priors[:, class_labels].T  # [batch_size, num_concepts]
