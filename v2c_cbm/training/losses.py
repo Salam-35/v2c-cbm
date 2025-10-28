@@ -31,7 +31,14 @@ class CBMLossFunction(nn.Module):
         concept_supervision: str = "bce",
         kl_mode: str = "batch_conceptwise",
         groups: Optional[List[List[int]]] = None,
-        eps: float = 1e-8
+        eps: float = 1e-8,
+        # Classification loss controls
+        ce_type: str = "ce",
+        class_weights: Optional[torch.Tensor] = None,
+        focal_alpha: float = 1.0,
+        focal_gamma: float = 2.0,
+        # Concept BCE controls
+        concept_pos_weight: Optional[torch.Tensor] = None
     ):
         """
         Args:
@@ -57,6 +64,11 @@ class CBMLossFunction(nn.Module):
         self.kl_mode = kl_mode
         self.groups = groups or []
         self.eps = eps
+        self.ce_type = ce_type
+        self.class_weights = class_weights
+        self.focal_alpha = focal_alpha
+        self.focal_gamma = focal_gamma
+        self.concept_pos_weight = concept_pos_weight
 
         # Create group masks
         self._create_group_masks()
@@ -168,8 +180,16 @@ class CBMLossFunction(nn.Module):
         class_logits: torch.Tensor,
         class_labels: torch.Tensor
     ) -> torch.Tensor:
-        """Compute class classification loss."""
-        return F.cross_entropy(class_logits, class_labels)
+        """Compute class classification loss (CE or Focal/weighted)."""
+        if self.ce_type == "focal":
+            criterion = FocalLoss(alpha=self.focal_alpha, gamma=self.focal_gamma)
+            return criterion(class_logits, class_labels)
+        else:
+            weight = None
+            if self.class_weights is not None:
+                # Ensure device and dtype
+                weight = self.class_weights.to(class_logits.device, dtype=class_logits.dtype)
+            return F.cross_entropy(class_logits, class_labels, weight=weight)
 
     def _compute_concept_loss(
         self,
@@ -197,9 +217,14 @@ class CBMLossFunction(nn.Module):
         concept_mask: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         """Compute BCE loss for independent concepts."""
+        pos_weight = None
+        if self.concept_pos_weight is not None:
+            pos_weight = self.concept_pos_weight.to(concept_logits.device, dtype=concept_logits.dtype)
+
         loss = F.binary_cross_entropy_with_logits(
             concept_logits,
             concept_labels,
+            pos_weight=pos_weight,
             reduction='none'
         )
 
@@ -362,6 +387,10 @@ class CBMLossFunction(nn.Module):
         priors: torch.Tensor
     ) -> torch.Tensor:
         """Compute class-wise KL over batch."""
+        # Ensure priors is on the same device as concept_probs
+        if priors.device != concept_probs.device:
+            priors = priors.to(concept_probs.device)
+
         unique_classes = torch.unique(class_labels)
         total_kl = torch.tensor(0.0, device=concept_probs.device)
 
@@ -474,6 +503,15 @@ def create_loss_function(config: Dict) -> CBMLossFunction:
     """Create loss function from configuration."""
     loss_config = config.get("loss", {})
 
+    # Optional class weights (list/array) and concept pos_weight
+    class_weights = None
+    if loss_config.get("class_weights") is not None:
+        class_weights = torch.tensor(loss_config.get("class_weights"), dtype=torch.float32)
+
+    concept_pos_weight = None
+    if loss_config.get("concept_pos_weight") is not None:
+        concept_pos_weight = torch.tensor(loss_config.get("concept_pos_weight"), dtype=torch.float32)
+
     return CBMLossFunction(
         lambda_ce=loss_config.get("lambda_ce", 1.0),
         lambda_concept=loss_config.get("lambda_concept", 1.0),
@@ -484,5 +522,10 @@ def create_loss_function(config: Dict) -> CBMLossFunction:
         concept_supervision=loss_config.get("concept_supervision", "bce"),
         kl_mode=loss_config.get("kl_mode", "batch_conceptwise"),
         groups=config.get("groups", []),
-        eps=loss_config.get("eps", 1e-8)
+        eps=loss_config.get("eps", 1e-8),
+        ce_type=loss_config.get("ce_type", "ce"),
+        class_weights=class_weights,
+        focal_alpha=loss_config.get("focal_alpha", 1.0),
+        focal_gamma=loss_config.get("focal_gamma", 2.0),
+        concept_pos_weight=concept_pos_weight
     )

@@ -309,11 +309,14 @@ def create_concept_aware_dataset(
         'wbcatt': 'concept_labels_wbcatt.csv',
         'ph2': 'concept_labels_ph2.csv',
         'flowers': None,  # No GT concepts, use V2C only
-        'garbage': None   # No GT concepts, use V2C only
+        'garbage': None   # Will use soft labels from artifacts if available
     }
 
-    concept_labels_file = None
-    if dataset_name in concept_files and concept_files[dataset_name]:
+    # Check if concept_labels_file is explicitly specified in config
+    concept_labels_file = config.get('concept_labels_file', None)
+
+    # Otherwise use default based on dataset name
+    if concept_labels_file is None and dataset_name in concept_files and concept_files[dataset_name]:
         concept_labels_file = os.path.join(root, concept_files[dataset_name])
 
     # Determine splits file

@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 from typing import Dict, Optional, List, Union
 import numpy as np
+import math
 
 from .encoder import create_encoder, get_encoder_feature_dim
 from .heads import CBMHead, ClassifierHead, ProjectorHead, create_cbm_head, create_classifier_head
@@ -27,7 +28,8 @@ class V2C_CBM(nn.Module):
         classifier_head: ClassifierHead,
         concept_text_emb: Optional[torch.Tensor] = None,
         projector: Union[str, ProjectorHead] = "dot",
-        temperature: float = 0.07
+        temperature: float = 0.07,
+        projector_bias_p0: float = 0.05
     ):
         """
         Args:
@@ -50,9 +52,10 @@ class V2C_CBM(nn.Module):
         self.num_classes = classifier_head.num_classes
 
         # Set up concept text embeddings
-        self.concept_text_emb = None
         if concept_text_emb is not None:
             self.register_buffer("concept_text_emb", concept_text_emb)
+        else:
+            self.concept_text_emb = None
 
         # Set up projector
         if isinstance(projector, str):
@@ -68,6 +71,13 @@ class V2C_CBM(nn.Module):
                 self.projector = nn.Linear(self.feature_dim, self.num_concepts)
         else:
             self.projector = projector
+
+        # Learnable per-concept bias (logit space) for projector path
+        # Initialize to a sparse prior p0 (default 5%) to avoid all-ones activations
+        p0 = float(projector_bias_p0)
+        p0 = min(max(p0, 1e-4), 1.0 - 1e-4)
+        init_logit = math.log(p0 / (1.0 - p0))
+        self.projector_bias = nn.Parameter(torch.full((self.num_concepts,), init_logit))
 
     def forward(
         self,
@@ -93,14 +103,37 @@ class V2C_CBM(nn.Module):
 
         # Get concept predictions
         if self.concept_text_emb is not None and hasattr(self.projector, 'forward'):
-            # Use projector with text embeddings
+            # Use projector with text embeddings to get concept similarities
             concept_scores = self.projector(image_features, self.concept_text_emb)
             # Scale by temperature
             concept_scores = concept_scores / self.temperature
-            # Pass through CBM head (which will apply sigmoid/softmax)
-            cbm_output = self.cbm_head(concept_scores, return_aux=return_aux)
+
+            # NOTE: Do not add CBM head linear bias to projector-based scores.
+            # Adding the linear bias here can heavily shift logits and cause
+            # saturation when combined with low temperatures, leading to
+            # persistent 0/1 concept probabilities and vanishing gradients.
+
+            # Add learnable per-concept logit shift (acts as threshold)
+            concept_scores = concept_scores + self.projector_bias
+
+            # Apply activation
+            if self.cbm_head.mode == "sigmoid":
+                concept_probs = torch.sigmoid(concept_scores)
+            elif self.cbm_head.mode == "softmax":
+                concept_probs = torch.softmax(concept_scores, dim=-1)
+            else:
+                raise ValueError(f"Unknown CBM mode: {self.cbm_head.mode}")
+
+            # Apply bias_gamma if enabled (can be disabled via config)
+            if self.cbm_head.use_bias_gamma and hasattr(self.cbm_head, 'gamma'):
+                concept_probs = concept_probs * torch.sigmoid(self.cbm_head.gamma)
+
+            cbm_output = {
+                "concept_probs": concept_probs,
+                "concept_logits": concept_scores
+            }
         else:
-            # Direct prediction from image features
+            # Direct prediction from image features (learned prototypes)
             cbm_output = self.cbm_head(image_features, return_aux=return_aux)
 
         concept_logits = cbm_output["concept_logits"]
@@ -434,7 +467,8 @@ def create_v2c_cbm_from_config(config: Dict) -> V2C_CBM:
         classifier_head=classifier_head,
         concept_text_emb=concept_text_emb,
         projector=config.get("projector", "dot"),
-        temperature=config.get("temperature", 0.07)
+        temperature=config.get("temperature", 0.07),
+        projector_bias_p0=config.get("projector_bias_p0", 0.05)
     )
 
     return model

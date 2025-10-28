@@ -7,7 +7,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
-from torch.cuda.amp import GradScaler, autocast
+from torch.amp import GradScaler, autocast
 try:
     from tqdm.auto import tqdm as _tqdm_auto
 except Exception:  # pragma: no cover - tqdm optional
@@ -93,7 +93,8 @@ class CBMTrainer:
 
         # Mixed precision scaler
         if self.mixed_precision:
-            self.scaler = GradScaler()
+            # Use new torch.amp API
+            self.scaler = GradScaler('cuda')
 
         # Move model to device
         self.model = self.model.to(self.device)
@@ -137,7 +138,7 @@ class CBMTrainer:
 
             # Forward pass
             if self.mixed_precision:
-                with autocast():
+                with autocast('cuda'):
                     loss_dict = self._compute_loss(batch, concept_priors)
             else:
                 loss_dict = self._compute_loss(batch, concept_priors)

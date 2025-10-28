@@ -81,9 +81,11 @@ inference:
   evaluate: false         # run metrics on a labeled split
   eval_split: test        # which split to evaluate: train|val|test
   log_classwise: false    # print per-class precision/recall/F1
+  denylist: null          # comma-separated concept names to ignore at inference
 
 # Testing configuration
 testing:
   checkpoint: null        # path to model checkpoint; defaults to best/latest in checkpoint_dir
   log_classwise: true
   save_predictions: true
+  denylist: null          # comma-separated concept names to ignore during testing

@@ -202,7 +202,8 @@ class ClassifierHead(nn.Module):
         kind: str = "linear",
         hidden_dim: Optional[int] = None,
         dropout: float = 0.0,
-        use_concept_mask: bool = True
+        use_concept_mask: bool = True,
+        input_norm: str = "none"
     ):
         """
         Args:
@@ -218,6 +219,13 @@ class ClassifierHead(nn.Module):
         self.num_classes = num_classes
         self.kind = kind
         self.use_concept_mask = use_concept_mask
+        self.input_norm = input_norm
+
+        # Optional input normalization to stabilize small-magnitude inputs
+        if input_norm == "batchnorm":
+            self.input_bn = nn.BatchNorm1d(num_concepts)
+        else:
+            self.input_bn = None
 
         if kind == "linear":
             self.classifier = nn.Linear(num_concepts, num_classes)
@@ -258,6 +266,11 @@ class ClassifierHead(nn.Module):
             masked_concepts = concept_probs * concept_mask
         else:
             masked_concepts = concept_probs
+
+        # Optional normalization
+        if self.input_bn is not None:
+            # BatchNorm1d expects [N, C]
+            masked_concepts = self.input_bn(masked_concepts)
 
         # Get class logits
         class_logits = self.classifier(masked_concepts)
@@ -460,5 +473,6 @@ def create_classifier_head(config: Dict) -> ClassifierHead:
         kind=clf_config.get("kind", "linear"),
         hidden_dim=clf_config.get("hidden_dim", None),
         dropout=clf_config.get("dropout", 0.0),
-        use_concept_mask=clf_config.get("use_concept_mask", True)
+        use_concept_mask=clf_config.get("use_concept_mask", True),
+        input_norm=clf_config.get("input_norm", "none")
     )

@@ -14,6 +14,7 @@ from v2c_cbm.training.losses import create_loss_function
 from v2c_cbm.training.optimizer import create_optimizer_and_scheduler
 from v2c_cbm.training.trainer import create_trainer_from_config
 from v2c_cbm.data.loader import create_dataloaders_from_config
+from v2c_cbm.data.loader import get_concept_statistics
 from v2c_cbm.tokenizer.v2c import create_tokenizer_from_config
 from v2c_cbm.utils.seed import set_seed
 from v2c_cbm.utils.logging import setup_logger
@@ -68,11 +69,66 @@ def main(cfg: DictConfig) -> None:
         if getattr(tokenizer, 'concepts_raw', None) is not None:
             cfg.dataset.num_concepts = int(len(tokenizer.concepts_raw))
 
+    # Load concept text embeddings if available
+    if hasattr(tokenizer, 'concept_text_emb') and tokenizer.concept_text_emb is not None:
+        logger.info(f"✓ Loading concept text embeddings: {tokenizer.concept_text_emb.shape}")
+        # Save path to temp file for model loading
+        import tempfile
+        temp_emb_path = os.path.join(cfg.get("artifacts_dir", "./data/artifacts"), "concept_text_emb.npy")
+        cfg.concept_text_emb_path = temp_emb_path
+        logger.info(f"✓ Using semantic concept embeddings from CLIP")
+    else:
+        logger.warning("⚠ No concept text embeddings found - model will use learned prototypes")
+
     OmegaConf.set_struct(cfg, True)
 
     # Create model
     model = create_v2c_cbm_from_config(cfg)
     logger.info(f"Model created with {sum(p.numel() for p in model.parameters())} parameters")
+
+    # Derive and inject class weights and concept pos_weight from training data
+    try:
+        train_ds = dataloaders["train"].dataset
+        # Compute class weights (inverse frequency, normalized to mean=1)
+        class_indices = list(train_ds.class_labels.values())
+        num_classes = cfg.dataset.num_classes
+        counts = [0] * num_classes
+        for idx in class_indices:
+            if 0 <= idx < num_classes:
+                counts[idx] += 1
+        counts = [c if c > 0 else 1 for c in counts]
+        inv = [1.0 / c for c in counts]
+        mean_inv = sum(inv) / len(inv)
+        class_weights = [w / mean_inv for w in inv]
+
+        # Compute concept pos_weight from training stats if concept labels exist
+        concept_pos_weight = None
+        stats = get_concept_statistics(dataloaders["train"])
+        if stats:
+            # stats has per-concept dicts; assemble positive rates in index order
+            num_concepts = cfg.dataset.num_concepts
+            pos_rates = [0.01] * num_concepts
+            for k in range(num_concepts):
+                d = stats.get(f"concept_{k}")
+                if d is not None:
+                    pos_rates[k] = max(1e-3, min(1.0 - 1e-3, float(d.get("positive_rate", 0.01))))
+            # pos_weight = Nneg/Npos ≈ (1-p)/p
+            concept_pos_weight = [float((1.0 - p) / p) for p in pos_rates]
+
+        # Inject into cfg.loss
+        from omegaconf import OmegaConf
+        OmegaConf.set_struct(cfg, False)
+        if "loss" not in cfg:
+            cfg["loss"] = {}
+        cfg.loss["class_weights"] = class_weights
+        if concept_pos_weight is not None:
+            cfg.loss["concept_pos_weight"] = concept_pos_weight
+        # Prefer standard CE with weights; focal remains optional via config
+        if "ce_type" not in cfg.loss:
+            cfg.loss["ce_type"] = "ce"
+        OmegaConf.set_struct(cfg, True)
+    except Exception as e:
+        logger.warning(f"Failed to compute data-driven weights: {e}")
 
     # Create loss function
     loss_function = create_loss_function(cfg)
